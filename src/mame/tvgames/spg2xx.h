@@ -95,6 +95,38 @@ protected:
 	optional_device<i2cmem_device> m_i2cmem;
 };
 
+//ban_tam2 Wheel (quadrature encoder) implementation, tracks encoder state, direction & generates interrupts when the encoder is moved.
+class spg2xx_game_ban_tam2_state : public spg2xx_game_state
+{
+public:
+    spg2xx_game_ban_tam2_state(
+        const machine_config &mconfig,
+        device_type type,
+        const char *tag) :
+        spg2xx_game_state(mconfig, type, tag),
+        m_wheel(*this, "WHEEL%u", 1U)
+    { }
+
+    void ban_tam2(machine_config &config);
+
+protected:
+    virtual void machine_start() override;
+    virtual void machine_reset() override;
+
+private:
+    uint16_t portc_r();
+    TIMER_DEVICE_CALLBACK_MEMBER(encoder_tick);
+
+    required_ioport_array<2> m_wheel;
+
+    uint16_t m_wheel_previous[2]{};
+    int32_t m_wheel_pending[2]{};
+    uint8_t m_encoder_phase[2]{};
+    int8_t m_encoder_direction[2]{};
+    bool m_wheel_initialized = false;
+};
+
+
 
 class spg2xx_game_pballpup_state : public spg2xx_game_state
 {

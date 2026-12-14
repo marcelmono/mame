@@ -490,6 +490,39 @@ static INPUT_PORTS_START( spg2xx ) // base structure for easy debugging / figuri
 	PORT_DIPSETTING(      0x8000, "8000" )
 INPUT_PORTS_END
 
+//ban_tam2 wheel (quadrature encoder, mouse wheel) and button implementation for 2 players, battery Condition 
+static INPUT_PORTS_START( ban_tam2 )
+    PORT_INCLUDE( spg2xx )
+
+    PORT_MODIFY("P1")
+    PORT_BIT( 0x0001, IP_ACTIVE_LOW, IPT_BUTTON1 ) PORT_PLAYER(1)
+    PORT_BIT( 0x0010, IP_ACTIVE_LOW, IPT_BUTTON1 ) PORT_PLAYER(2)
+
+    PORT_MODIFY("P3")
+    PORT_BIT( 0x000f, IP_ACTIVE_HIGH, IPT_CUSTOM )
+    PORT_CONFNAME( 0x0100, 0x0000, "Battery Condition" )
+    PORT_CONFSETTING( 0x0000, "Normal" )
+    PORT_CONFSETTING( 0x0100, "Low" )
+
+    PORT_START("WHEEL1")
+    PORT_BIT( 0xffff, 0x0000, IPT_DIAL )
+        PORT_NAME("P1 Wheel")
+        PORT_PLAYER(1)
+        PORT_SENSITIVITY(1)
+        PORT_KEYDELTA(100)
+        PORT_CODE_DEC(KEYCODE_UP)
+        PORT_CODE_INC(KEYCODE_DOWN)
+
+    PORT_START("WHEEL2")
+    PORT_BIT( 0xffff, 0x0000, IPT_DIAL )
+        PORT_NAME("P2 Wheel")
+        PORT_PLAYER(2)
+        PORT_SENSITIVITY(1)
+        PORT_KEYDELTA(100)
+        PORT_CODE_DEC(KEYCODE_W)
+        PORT_CODE_INC(KEYCODE_S)
+INPUT_PORTS_END
+
 static INPUT_PORTS_START( smartcyc )
 	PORT_START("P1")
 	// lower bits are related to steering position?
@@ -1836,6 +1869,117 @@ void spg2xx_game_state::spg2xx(machine_config &config)
 	m_maincpu->porta_in().set(FUNC(spg2xx_game_state::base_porta_r));
 	m_maincpu->portb_in().set(FUNC(spg2xx_game_state::base_portb_r));
 	m_maincpu->portc_in().set(FUNC(spg2xx_game_state::base_portc_r));
+}
+
+//register ban_tam2 variables on start
+void spg2xx_game_ban_tam2_state::machine_start()
+{
+    spg2xx_game_state::machine_start();
+
+    save_item(NAME(m_wheel_previous));
+    save_item(NAME(m_wheel_pending));
+    save_item(NAME(m_encoder_phase));
+    save_item(NAME(m_encoder_direction));
+    save_item(NAME(m_wheel_initialized));
+}
+//reset ban_tam2 variables on reset to defaults
+void spg2xx_game_ban_tam2_state::machine_reset()
+{
+    spg2xx_game_state::machine_reset();
+
+    for (int player = 0; player < 2; player++)
+    {
+        m_wheel_previous[player] = 0;
+        m_wheel_pending[player] = 0;
+        m_encoder_phase[player] = 0;
+        m_encoder_direction[player] = 0;
+    }
+
+    m_wheel_initialized = false;
+}
+
+//ban_tam2: quadrature encoder state machine
+TIMER_DEVICE_CALLBACK_MEMBER(
+    spg2xx_game_ban_tam2_state::encoder_tick)
+{
+    for (int player = 0; player < 2; player++)
+    {
+        const uint16_t position = m_wheel[player]->read();
+
+        if (!m_wheel_initialized)
+        {
+            m_wheel_previous[player] = position;
+            continue;
+        }
+
+        // Calculate movement, 16-bit wraparound.
+        const int16_t delta =
+            int16_t(position - m_wheel_previous[player]);
+
+        m_wheel_previous[player] = position;
+
+        // Limit queued movement, avoid input lag.
+        m_wheel_pending[player] = std::clamp(
+            m_wheel_pending[player] + delta, -32, 32);
+
+        // Start a new detent from stable phase only
+        if ((m_encoder_phase[player] & 1) == 0)
+        {
+            if (m_wheel_pending[player] == 0)
+                continue;
+
+            m_encoder_direction[player] =
+                m_wheel_pending[player] > 0 ? 1 : -1;
+
+            m_wheel_pending[player] -=
+                m_encoder_direction[player];
+        }
+
+        // 1 mechanical detent = both transitions
+        m_encoder_phase[player] =
+            (m_encoder_phase[player] +
+            (m_encoder_direction[player] > 0 ? 1 : 3)) & 3;
+    }
+
+    m_wheel_initialized = true;
+}
+
+//ban_tam2: connect virtual encoder to GPIO Port C
+uint16_t spg2xx_game_ban_tam2_state::portc_r()
+{
+    // Raw electrical levels: Channel A --> Bit 0.
+    // Two transitions per mechanical detent.
+    static constexpr uint8_t encoder_states[4] =
+    {
+        0x03, 0x02, 0x00, 0x01
+    };
+
+    // Use battery detection & all other GPIO inputs.
+    uint16_t data = m_io_p3->read() & 0xfff0;
+
+    // Player 1: PC0 & PC1.
+    data |= encoder_states[m_encoder_phase[0]];
+
+    // Player 2: PC2 & PC3.
+    data |= encoder_states[m_encoder_phase[1]] << 2;
+
+    return data;
+}
+
+//ban_tam2: emulated polling timer for controller
+void spg2xx_game_ban_tam2_state::ban_tam2(
+    machine_config &config)
+{
+    spg2xx(config);
+
+    m_maincpu->portc_in().set(
+        FUNC(spg2xx_game_ban_tam2_state::portc_r));
+
+    // Measurement: Game Samples at ~512 Hz.
+    // 1 electrical transition = multiple samples
+    TIMER(config, "encoder_timer").configure_periodic(
+        FUNC(spg2xx_game_ban_tam2_state::encoder_tick),
+        attotime::from_msec(8));
 }
 
 void spg2xx_game_state::spg2xx_pal(machine_config& config)
@@ -3417,7 +3561,7 @@ CONS( 2006, dmbtjunc,   0,        0,      spg2xx,     dmbtjunc,   spg2xx_game_st
 CONS( 2006, ban_krkk,   0,        0,      spg2xx,     ban_krkk,   spg2xx_game_state,               init_crc,      "Bandai", "Let's! TV Play Nou to Karada o Kitaeru Taikan Zunou Family Mattore (Japan)", MACHINE_IMPERFECT_SOUND )
 
 // Let's!TVプレイ チームたいこー! カードでパワーUP! たまごっちスクール選手権 - has IR for optional connectivity with external Tamagotchi device, and a card scanner used for gameplay
-CONS( 2007, ban_tam2,   0,        0,      spg2xx,     spg2xx,     spg2xx_game_state,               init_crc,      "Bandai", "Let's! TV Play Team Taikou! Card de Power Up! Tamagotchi School Senshuken (Japan)", MACHINE_NOT_WORKING | MACHINE_IMPERFECT_SOUND )
+CONS( 2007, ban_tam2,   0,        0,      ban_tam2,     ban_tam2,     spg2xx_game_ban_tam2_state,               init_crc,      "Bandai", "Let's! TV Play Team Taikou! Card de Power Up! Tamagotchi School Senshuken (Japan)", MACHINE_NOT_WORKING | MACHINE_IMPERFECT_SOUND )
 
 CONS( 2007, epo_tetr,   0,        0,      epo_tetr,   epo_tetr,   epo_tetr_game_state,             empty_init,    "Epoch", "Minna no Tetris (Japan)", MACHINE_IMPERFECT_SOUND )
 
