@@ -95,7 +95,9 @@ protected:
 	optional_device<i2cmem_device> m_i2cmem;
 };
 
-//ban_tam2 Wheel (quadrature encoder) implementation, tracks encoder state, direction & generates interrupts when the encoder is moved.
+//ban_tam2 Wheel (quadrature encoder) implementation
+//encoder state, direction & interrupts on "Movement"
+//Barcode Reader state
 class spg2xx_game_ban_tam2_state : public spg2xx_game_state
 {
 public:
@@ -115,7 +117,9 @@ protected:
 
 private:
     uint16_t portc_r();
+	uint16_t porta_r();
     TIMER_DEVICE_CALLBACK_MEMBER(encoder_tick);
+	TIMER_CALLBACK_MEMBER(barcode_tick);
 
     required_ioport_array<2> m_wheel;
 
@@ -124,6 +128,14 @@ private:
     uint8_t m_encoder_phase[2]{};
     int8_t m_encoder_direction[2]{};
     bool m_wheel_initialized = false;
+	
+	// Barcode reader state
+	emu_timer *m_barcode_timer = nullptr;
+
+	bool m_barcode_active = false;
+	bool m_barcode_level = false;
+	unsigned m_barcode_index = 0;
+	bool m_barcode_key_previous = false;
 };
 
 

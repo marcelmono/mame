@@ -490,13 +490,16 @@ static INPUT_PORTS_START( spg2xx ) // base structure for easy debugging / figuri
 	PORT_DIPSETTING(      0x8000, "8000" )
 INPUT_PORTS_END
 
-//ban_tam2 wheel (quadrature encoder, mouse wheel) and button implementation for 2 players, battery Condition 
+//ban_tam2 wheel:
+//quadrature encoder, buttons, battery state, barcode 
 static INPUT_PORTS_START( ban_tam2 )
+
     PORT_INCLUDE( spg2xx )
 
     PORT_MODIFY("P1")
     PORT_BIT( 0x0001, IP_ACTIVE_LOW, IPT_BUTTON1 ) PORT_PLAYER(1)
     PORT_BIT( 0x0010, IP_ACTIVE_LOW, IPT_BUTTON1 ) PORT_PLAYER(2)
+	PORT_BIT( 0x0100, IP_ACTIVE_HIGH, IPT_CUSTOM )
 
     PORT_MODIFY("P3")
     PORT_BIT( 0x000f, IP_ACTIVE_HIGH, IPT_CUSTOM )
@@ -521,6 +524,12 @@ static INPUT_PORTS_START( ban_tam2 )
         PORT_KEYDELTA(100)
         PORT_CODE_DEC(KEYCODE_W)
         PORT_CODE_INC(KEYCODE_S)
+
+	PORT_START("BARCODE")
+	PORT_BIT( 0x0001, IP_ACTIVE_HIGH, IPT_BUTTON2 )
+		PORT_NAME("Scan Test Card")
+		PORT_CODE(KEYCODE_B)
+
 INPUT_PORTS_END
 
 static INPUT_PORTS_START( smartcyc )
@@ -1876,11 +1885,20 @@ void spg2xx_game_ban_tam2_state::machine_start()
 {
     spg2xx_game_state::machine_start();
 
-    save_item(NAME(m_wheel_previous));
+	m_barcode_timer = timer_alloc(FUNC(spg2xx_game_ban_tam2_state::barcode_tick), this);
+
+save_item(NAME(m_wheel_previous));
     save_item(NAME(m_wheel_pending));
     save_item(NAME(m_encoder_phase));
     save_item(NAME(m_encoder_direction));
     save_item(NAME(m_wheel_initialized));
+
+	// Register barcode reader state for save states.
+	save_item(NAME(m_barcode_active));
+	save_item(NAME(m_barcode_level));
+	save_item(NAME(m_barcode_index));
+	save_item(NAME(m_barcode_key_previous));
+
 }
 //reset ban_tam2 variables on reset to defaults
 void spg2xx_game_ban_tam2_state::machine_reset()
@@ -1896,7 +1914,86 @@ void spg2xx_game_ban_tam2_state::machine_reset()
     }
 
     m_wheel_initialized = false;
+
+	// Reset barcode reader to its idle state.
+	m_barcode_active = false;
+	m_barcode_level = false;
+	m_barcode_index = 0;
+	m_barcode_key_previous = false;
+
+	// Disable any pending barcode timer event.
+	m_barcode_timer->adjust(attotime::never);
 }
+
+// Experimental barcode data: LET'S-009 (TMU85534T).
+// Code 128A, alternating bar and space widths in modules.
+static constexpr uint8_t ban_tam2_barcode_widths[] =
+{
+    2, 1, 1, 4, 1, 2,       // Start A (103)
+    2, 1, 3, 3, 1, 1,       // T (52)
+    1, 1, 3, 1, 2, 3,       // M (45)
+    2, 1, 3, 1, 3, 1,       // U (53)
+    3, 1, 1, 2, 2, 2,       // 8 (24)
+    2, 1, 3, 2, 1, 2,       // 5 (21)
+    2, 1, 3, 2, 1, 2,       // 5 (21)
+    2, 2, 1, 1, 3, 2,       // 3 (19)
+    2, 2, 1, 2, 3, 1,       // 4 (20)
+    2, 1, 3, 3, 1, 1,       // T (52)
+    2, 3, 1, 1, 3, 1,       // Checksum (50)
+    2, 3, 3, 1, 1, 1, 2     // Stop (106)
+};
+
+// Experimental swipe speed: one module = 1000 us.
+static constexpr unsigned ban_tam2_barcode_module_us = 1000;
+
+static_assert(std::size(ban_tam2_barcode_widths) == 73,
+    "Unexpected barcode element count");
+
+
+// ban_tam2: barcode pulse generation.
+TIMER_CALLBACK_MEMBER(
+	spg2xx_game_ban_tam2_state::barcode_tick)
+{
+	// Ignore callbacks when no scan is active.
+	if (!m_barcode_active)
+		return;
+
+	// Transmit the next barcode element.
+	if (m_barcode_index < std::size(ban_tam2_barcode_widths))
+	{
+		m_barcode_level = !m_barcode_level;
+
+		const unsigned duration_us =
+			ban_tam2_barcode_widths[m_barcode_index] *
+			ban_tam2_barcode_module_us;
+
+		m_barcode_index++;
+
+		m_barcode_timer->adjust(
+			attotime::from_usec(duration_us));
+
+		return;
+	}
+
+	// Generate one additional trailing pulse.
+	if (m_barcode_index == std::size(ban_tam2_barcode_widths))
+	{
+		m_barcode_level = true;
+		m_barcode_index++;
+
+		m_barcode_timer->adjust(attotime::from_msec(5));
+
+		return;
+	}
+
+	// End transmission and return to idle.
+	m_barcode_level = false;
+	m_barcode_active = false;
+	m_barcode_index = 0;
+
+	m_barcode_timer->adjust(attotime::never);
+}
+
 
 //ban_tam2: quadrature encoder state machine
 TIMER_DEVICE_CALLBACK_MEMBER(
@@ -1942,6 +2039,38 @@ TIMER_DEVICE_CALLBACK_MEMBER(
     }
 
     m_wheel_initialized = true;
+
+	// Read virtual barcode swipe button
+	const bool barcode_pressed = BIT(ioport("BARCODE")->read(), 0);
+
+	// Detect a new button press and initiate a card swipe.
+	if (barcode_pressed && !m_barcode_key_previous
+		&& !m_barcode_active)
+	{
+		m_barcode_active = true;
+		m_barcode_index = 0;
+		m_barcode_level = true;
+
+		m_barcode_timer->adjust(attotime::from_msec(5));
+
+		logerror("Barcode: Scan started\n");
+	}
+
+	// Remember the button
+	m_barcode_key_previous = barcode_pressed;
+}
+
+// ban_tam2: connect virtual barcode sensor to GPIO Port A.
+uint16_t spg2xx_game_ban_tam2_state::porta_r()
+{
+    // Preserve all GPIO inputs except PA8.
+    uint16_t data = m_io_p1->read() & 0xfeff;
+
+    // Apply the current barcode sensor level to PA8.
+    if (m_barcode_level)
+        data |= 0x0100;
+
+    return data;
 }
 
 //ban_tam2: connect virtual encoder to GPIO Port C
@@ -1966,13 +2095,16 @@ uint16_t spg2xx_game_ban_tam2_state::portc_r()
     return data;
 }
 
-//ban_tam2: emulated polling timer for controller
+//ban_tam2: emulated polling timer for controller & barcode
 void spg2xx_game_ban_tam2_state::ban_tam2(
     machine_config &config)
 {
     spg2xx(config);
 
-    m_maincpu->portc_in().set(
+	m_maincpu->porta_in().set(
+    FUNC(spg2xx_game_ban_tam2_state::porta_r));
+
+	m_maincpu->portc_in().set(
         FUNC(spg2xx_game_ban_tam2_state::portc_r));
 
     // Measurement: Game Samples at ~512 Hz.
